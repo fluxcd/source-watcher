@@ -55,6 +55,14 @@ func (r *ArtifactGeneratorReconciler) finalize(ctx context.Context,
 		return ctrl.Result{}, nil
 	}
 
+	// Retry later if any of the ExternalArtifacts is being
+	// reconciled by another ArtifactGenerator.
+	lease := r.artifactLocks.newLease()
+	defer lease.release()
+	if key, ok := lease.tryAcquire(inventoryLockKeys(obj)...); !ok {
+		return r.requeueBusy(ctx, obj, key), nil
+	}
+
 	// Delete the objects found in the inventory. Objects whose deletion is
 	// not confirmed are kept in the inventory so the finalizer is retried on
 	// the next reconciliation.
