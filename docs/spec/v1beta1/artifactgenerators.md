@@ -1028,6 +1028,25 @@ the `.status.inventory` field. The inventory is used by the controller to keep
 track of the generated ExternalArtifacts and the managed namespaces, and to
 perform garbage collection of the ones that are no longer targeted.
 
+ExternalArtifacts that were taken over by another ArtifactGenerator are removed
+from the inventory of the previous owner without being deleted.
+
+When several ArtifactGenerators declare the same ExternalArtifact, the last one
+to reconcile takes it over. To move an ExternalArtifact to another
+ArtifactGenerator without it being deleted:
+
+1. Annotate the current owner with
+   `source.extensions.fluxcd.io/reconcile: disabled`, so that it doesn't take
+   the ExternalArtifact back.
+2. Add the artifact to the new owner and wait for it to become ready. A warning
+   event with the `OwnershipConflict` reason is expected.
+3. While the previous owner is still disabled, remove the artifact from its
+   `.spec.artifacts`. If the artifact is generated from a `.spec.pathPattern`,
+   remove its directory from the source instead, and wait for the source to
+   be updated.
+4. Remove the annotation from the previous owner, and request a reconciliation
+   with the `reconcile.fluxcd.io/requestedAt` annotation.
+
 Each entry has a `kind`:
 
 - Generated artifacts have `kind: ExternalArtifact`, along with the `name`,
