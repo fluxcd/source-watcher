@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	gotkmeta "github.com/fluxcd/pkg/apis/meta"
@@ -289,6 +290,73 @@ func TestArtifactGeneratorReconciler_Reconcile(t *testing.T) {
 	a, err := findArtifactsInStorage(obj.Namespace)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(a).To(HaveLen(0))
+}
+
+// TestArtifactGeneratorReconciler_RetainsCurrentArtifacts exercises retention
+// when both the published archives and an older revision have expired.
+func TestArtifactGeneratorReconciler_RetainsCurrentArtifacts(t *testing.T) {
+	g := NewWithT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	ns, err := testEnv.CreateNamespace(ctx, "retention")
+	g.Expect(err).NotTo(HaveOccurred())
+	key := client.ObjectKey{Namespace: ns.Name, Name: "retention"}
+	req := reconcile.Request{NamespacedName: key}
+	obj := getArtifactGenerator(key)
+	g.Expect(testClient.Create(ctx, obj)).To(Succeed())
+	g.Expect(applyGitRepository(key, "main@sha256:abc123", []gotktestsrv.File{
+		{Name: "app.yaml", Body: "version: 1"},
+	})).To(Succeed())
+	g.Expect(applyOCIRepository(key, digest.FromString("initial").String(), []gotktestsrv.File{
+		{Name: "config.yaml", Body: "ociVersion: 1"},
+	})).To(Succeed())
+
+	reconciler := getArtifactGeneratorReconciler()
+	_, err = reconciler.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+	_, err = reconciler.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	gitKey := client.ObjectKey{Namespace: ns.Name, Name: obj.Spec.OutputArtifacts[0].Name}
+	previous := &sourcev1.ExternalArtifact{}
+	g.Expect(testClient.Get(ctx, gitKey, previous)).To(Succeed())
+	g.Expect(previous.Status.Artifact).NotTo(BeNil())
+	expired := time.Now().Add(-2 * retentionTTL)
+	previousPath := testStorage.LocalPath(*previous.Status.Artifact)
+	previousTime := expired.Add(-retentionTTL)
+	g.Expect(os.Chtimes(previousPath, previousTime, previousTime)).To(Succeed())
+
+	// Age the newly built archives before garbage collection runs.
+	watchClient, err := client.NewWithWatch(testEnv.Config, client.Options{Scheme: testEnv.Scheme()})
+	g.Expect(err).NotTo(HaveOccurred())
+	reconciler.Client = interceptor.NewClient(watchClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if ea, ok := obj.(*sourcev1.ExternalArtifact); ok && subresource == "status" {
+				path := testStorage.LocalPath(*ea.Status.Artifact)
+				if err := os.Chtimes(path, expired, expired); err != nil {
+					return err
+				}
+			}
+			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	g.Expect(applyGitRepository(key, "main@sha256:def456", []gotktestsrv.File{
+		{Name: "app.yaml", Body: "version: 2"},
+	})).To(Succeed())
+	_, err = reconciler.Reconcile(ctx, req)
+	g.Expect(err).NotTo(HaveOccurred())
+
+	fetcher := gotkfetch.New(gotkfetch.WithMaxDownloadSize(1 << 20))
+	for _, output := range obj.Spec.OutputArtifacts {
+		ea := &sourcev1.ExternalArtifact{}
+		g.Expect(testClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: output.Name}, ea)).To(Succeed())
+		g.Expect(gotkconditions.IsReady(ea)).To(BeTrue())
+		artifact := ea.Status.Artifact
+		g.Expect(artifact).NotTo(BeNil())
+		g.Expect(fetcher.FetchWithContext(ctx, artifact.URL, artifact.Digest, t.TempDir())).To(Succeed())
+	}
+	g.Expect(previousPath).NotTo(BeAnExistingFile())
 }
 
 func TestArtifactGeneratorReconciler_fetchSources(t *testing.T) {

@@ -522,7 +522,7 @@ func (r *ArtifactGeneratorReconciler) reconcile(ctx context.Context,
 
 	// Garbage collect old artifacts in storage according to the retention policy.
 	for _, eaRef := range eaRefs {
-		storagePath := gotkstroage.ArtifactPath(sourcev1.ExternalArtifactKind, eaRef.Namespace, eaRef.Name, "*")
+		storagePath := gotkstroage.ArtifactPath(sourcev1.ExternalArtifactKind, eaRef.Namespace, eaRef.Name, eaRef.Filename)
 		delFiles, err := r.Storage.GarbageCollect(ctx, gotkmeta.Artifact{Path: storagePath}, 5*time.Minute)
 		if err != nil {
 			log.Error(err, "failed to garbage collect artifacts", "path", storagePath)
