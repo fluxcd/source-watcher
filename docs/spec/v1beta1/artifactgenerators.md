@@ -748,6 +748,12 @@ namespace is kept in the inventory and the deletion is retried on the next
 reconciliation, keeping the ArtifactGenerator in the terminating state when
 it is being deleted.
 
+Namespaces that carry the `source.extensions.fluxcd.io/generator` label of
+another ArtifactGenerator are not pruned. When an ArtifactGenerator is recreated,
+its namespaces carry the label of the previous one until they are applied again.
+Existing namespaces with the `IfNotPresent` apply policy are never relabeled, so
+they must be deleted manually, or have the label removed before pruning.
+
 Deleting an ArtifactGenerator that manages namespaces or cross-namespace
 artifacts requires the authorizing ServiceAccount. If it is no longer
 available, the controller cannot prune the managed objects: it logs them, leaves

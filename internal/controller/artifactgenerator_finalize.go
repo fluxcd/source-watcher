@@ -104,7 +104,7 @@ func (r *ArtifactGeneratorReconciler) finalizeReferences(ctx context.Context,
 				log.Info("Skipping managed namespace deletion, no ServiceAccount configured", "namespace", ref.Name)
 				continue
 			}
-			if err := r.deleteNamespace(ctx, ref.Name, auth); err != nil {
+			if err := r.deleteNamespace(ctx, obj, ref.Name, auth); err != nil {
 				log.Error(err, "Failed to delete Namespace, will retry", "namespace", ref.Name)
 				survivors = append(survivors, ref)
 			}
