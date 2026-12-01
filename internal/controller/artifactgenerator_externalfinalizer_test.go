@@ -28,7 +28,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	gotkmeta "github.com/fluxcd/pkg/apis/meta"
@@ -104,15 +103,10 @@ func TestNamespaceExternallyFinalized(t *testing.T) {
 	g := NewWithT(t)
 	ctx := context.Background()
 
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}}
-	kubeClient := fake.NewClientBuilder().WithScheme(NewTestScheme()).WithObjects(ns).Build()
-	r := &ArtifactGeneratorReconciler{
-		Client:   kubeClient,
-		Recorder: testEnv.GetEventRecorder(controllerName),
-	}
+	ns := &corev1.Namespace{Name: "tenant"}
 
 	// Without the annotation the controller remains accountable.
-	_, finalized, err := r.namespaceExternallyFinalized(ctx, "tenant")
+	finalized, err := namespaceExternallyFinalized(ctx, ns)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(finalized).To(BeFalse())
 
@@ -121,29 +115,21 @@ func TestNamespaceExternallyFinalized(t *testing.T) {
 	ns.Annotations = map[string]string{
 		swapi.ExternalFinalizerAnnotation: "core/v1/ConfigMap/flux-system/missing/uid-1",
 	}
-	g.Expect(kubeClient.Update(ctx, ns)).To(Succeed())
-	_, finalized, err = r.namespaceExternallyFinalized(ctx, "tenant")
+	finalized, err = namespaceExternallyFinalized(ctx, ns)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(finalized).To(BeTrue())
 
 	// A cluster-scoped reference is also accepted.
 	ns.Annotations[swapi.ExternalFinalizerAnnotation] = "fluxcd.controlplane.io/v1/ResourceSet/tenants/uid-2"
-	g.Expect(kubeClient.Update(ctx, ns)).To(Succeed())
-	_, finalized, err = r.namespaceExternallyFinalized(ctx, "tenant")
+	finalized, err = namespaceExternallyFinalized(ctx, ns)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(finalized).To(BeTrue())
 
 	// A malformed value is propagated to the caller.
 	ns.Annotations[swapi.ExternalFinalizerAnnotation] = "self"
-	g.Expect(kubeClient.Update(ctx, ns)).To(Succeed())
-	_, finalized, err = r.namespaceExternallyFinalized(ctx, "tenant")
+	finalized, err = namespaceExternallyFinalized(ctx, ns)
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(err.Error()).To(ContainSubstring(swapi.ExternalFinalizerAnnotation))
-	g.Expect(finalized).To(BeFalse())
-
-	// A missing namespace is treated as already gone.
-	_, finalized, err = r.namespaceExternallyFinalized(ctx, "does-not-exist")
-	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(finalized).To(BeFalse())
 }
 
@@ -213,6 +199,7 @@ func TestArtifactGeneratorReconciler_ManagedNamespacesExternalFinalizer(t *testi
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(apierrors.IsNotFound(testClient.Get(ctx, objKey, &swapi.ArtifactGenerator{}))).To(BeTrue())
 	g.Expect(testClient.Get(ctx, client.ObjectKey{Name: tgtName}, ns)).To(Succeed())
+	g.Expect(ns.DeletionTimestamp).To(BeNil())
 }
 
 func TestArtifactGeneratorReconciler_ManagedNamespacesExternalFinalizerMalformed(t *testing.T) {
@@ -275,6 +262,7 @@ func TestArtifactGeneratorReconciler_ManagedNamespacesExternalFinalizerMalformed
 	g.Expect(err).To(HaveOccurred())
 	g.Expect(testClient.Get(ctx, objKey, &swapi.ArtifactGenerator{})).To(Succeed())
 	g.Expect(testClient.Get(ctx, client.ObjectKey{Name: tgtName}, ns)).To(Succeed())
+	g.Expect(ns.DeletionTimestamp).To(BeNil())
 }
 
 func TestArtifactGeneratorReconciler_ManagedNamespacesExternalFinalizerDesiredState(t *testing.T) {

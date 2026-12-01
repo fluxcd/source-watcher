@@ -23,11 +23,9 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	swapi "github.com/fluxcd/source-watcher/api/v2/v1beta1"
 )
@@ -116,7 +114,7 @@ func parseExternalFinalizerRef(value string) (externalFinalizerRef, error) {
 	return ref, nil
 }
 
-// namespaceExternallyFinalized returns the managed Namespace and true when it
+// namespaceExternallyFinalized returns true when the managed Namespace
 // delegates its finalization to an external object. This is the case when the
 // namespace carries a valid externalFinalizer annotation.
 //
@@ -124,32 +122,23 @@ func parseExternalFinalizerRef(value string) (externalFinalizerRef, error) {
 // which keeps the controller RBAC narrow and avoids caching arbitrary kinds. A
 // malformed annotation value is reported to the caller, which surfaces it to
 // controller-runtime for a retry.
-func (r *ArtifactGeneratorReconciler) namespaceExternallyFinalized(ctx context.Context,
-	name string) (*corev1.Namespace, bool, error) {
+func namespaceExternallyFinalized(ctx context.Context, ns *corev1.Namespace) (bool, error) {
 	log := ctrl.LoggerFrom(ctx)
-
-	ns := &corev1.Namespace{}
-	if err := r.reader().Get(ctx, client.ObjectKey{Name: name}, ns); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("failed to get Namespace for external finalizer check: %w", err)
-	}
 
 	value, ok := ns.Annotations[swapi.ExternalFinalizerAnnotation]
 	if !ok || value == "" {
-		log.Info("No external finalizer claimed the namespace, proceeding with cleanup", "namespace", name)
-		return ns, false, nil
+		log.Info("No external finalizer claimed the namespace, proceeding with cleanup", "namespace", ns.Name)
+		return false, nil
 	}
 
 	if _, err := parseExternalFinalizerRef(value); err != nil {
-		return nil, false, fmt.Errorf("invalid %q annotation on namespace %q: %w",
-			swapi.ExternalFinalizerAnnotation, name, err)
+		return false, fmt.Errorf("invalid %q annotation on namespace %q: %w",
+			swapi.ExternalFinalizerAnnotation, ns.Name, err)
 	}
 
 	log.Info("Namespace finalization is delegated to an external object",
-		"namespace", name, "externalFinalizer", value)
-	return ns, true, nil
+		"namespace", ns.Name, "externalFinalizer", value)
+	return true, nil
 }
 
 // validateNamespaceMetadataExternalFinalizer rejects the reserved
