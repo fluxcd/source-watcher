@@ -1003,7 +1003,11 @@ with one of the following reasons:
 
 - `type: Ready`
 - `status: "False"`
-- `reason: BuildFailed | SourceFetchFailed | ReconciliationFailed`
+- `reason: BuildFailed | SourceFetchFailed | ReconciliationFailed | DependencyNotReady`
+
+The `DependencyNotReady` reason is set when another ArtifactGenerator is
+reconciling one of the same ExternalArtifacts. The reconciliation is retried at
+the interval set with the `--requeue-dependency` controller flag.
 
 Transient errors (e.g. network issues) will cause the controller to
 retry the reconciliation after a backoff period, while terminal errors
