@@ -20,16 +20,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
+	authzv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	gotkmeta "github.com/fluxcd/pkg/apis/meta"
@@ -1055,6 +1059,315 @@ func TestArtifactGeneratorReconciler_ManagedNamespacesTakeover(t *testing.T) {
 
 	// The takeover is summarized as an ownership conflict event on the AG.
 	g.Expect(eventsWithReason(getEvents(g, objKey.Name, objKey.Namespace), swapi.OwnershipConflictReason)).To(HaveLen(1))
+}
+
+func TestArtifactGeneratorReconciler_ManagedNamespacesPruneTakenOver(t *testing.T) {
+	tests := []struct {
+		name string
+		// prune triggers the deletion of the taken over namespace.
+		prune func(g *WithT, ctx context.Context, obj *swapi.ArtifactGenerator)
+	}{
+		{
+			name: "namespace removed from the previous owner",
+			prune: func(g *WithT, ctx context.Context, obj *swapi.ArtifactGenerator) {
+				obj.Spec.OutputArtifacts[0].Namespace = ""
+				g.Expect(testClient.Update(ctx, obj)).To(Succeed())
+			},
+		},
+		{
+			name: "previous owner deleted",
+			prune: func(g *WithT, ctx context.Context, obj *swapi.ArtifactGenerator) {
+				g.Expect(testClient.Delete(ctx, obj)).To(Succeed())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			reconciler := getArtifactGeneratorReconciler()
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			srcNS, err := testEnv.CreateNamespace(ctx, "test-mns-prunetake-src")
+			g.Expect(err).ToNot(HaveOccurred())
+			tgtName := fmt.Sprintf("test-mns-prunetake-tgt-%s", rand.String(5))
+			saName := fmt.Sprintf("test-mns-prunetake-sa-%s", rand.String(5))
+			g.Expect(createServiceAccountRBAC(ctx, saName, srcNS.Name)).To(Succeed())
+			g.Expect(grantNamespaceManagement(ctx, saName, srcNS.Name)).To(Succeed())
+
+			// Publish to the namespace with both generators, the second one
+			// taking over the namespace created by the first one.
+			oldKey := client.ObjectKey{Name: "old", Namespace: srcNS.Name}
+			newKey := client.ObjectKey{Name: "new", Namespace: srcNS.Name}
+			for _, key := range []client.ObjectKey{oldKey, newKey} {
+				obj := getArtifactGenerator(key)
+				obj.Spec.ServiceAccountName = saName
+				obj.Spec.Sources = obj.Spec.Sources[:1]
+				obj.Spec.ManagedNamespaces = &swapi.ManagedNamespaces{
+					Prune:        true,
+					AllowedNames: []string{"true"},
+				}
+				obj.Spec.OutputArtifacts = obj.Spec.OutputArtifacts[:1]
+				obj.Spec.OutputArtifacts[0].Namespace = tgtName
+				g.Expect(testClient.Create(ctx, obj)).To(Succeed())
+
+				files := []gotktestsrv.File{{Name: "app.yaml", Body: "generator: " + key.Name}}
+				g.Expect(applyGitRepository(key, "main@sha256:"+key.Name, files)).To(Succeed())
+				for range 2 {
+					_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+					g.Expect(err).ToNot(HaveOccurred())
+				}
+				g.Expect(testClient.Get(ctx, key, obj)).To(Succeed())
+				g.Expect(gotkconditions.IsReady(obj)).To(BeTrue())
+				g.Expect(obj.Status.Inventory).To(ContainElement(HaveField("Kind", swapi.NamespaceKind)))
+			}
+			newObj := &swapi.ArtifactGenerator{}
+			g.Expect(testClient.Get(ctx, newKey, newObj)).To(Succeed())
+
+			// Prune the namespace from the first generator.
+			oldObj := &swapi.ArtifactGenerator{}
+			g.Expect(testClient.Get(ctx, oldKey, oldObj)).To(Succeed())
+			tt.prune(g, ctx, oldObj)
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: oldKey})
+			g.Expect(err).ToNot(HaveOccurred())
+
+			// The first generator no longer tracks the namespace.
+			if err := testClient.Get(ctx, oldKey, oldObj); err == nil {
+				g.Expect(gotkconditions.IsReady(oldObj)).To(BeTrue())
+				g.Expect(oldObj.Status.Inventory).ToNot(ContainElement(HaveField("Kind", swapi.NamespaceKind)))
+			} else {
+				g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+			}
+
+			// The namespace and the artifact of the second generator are
+			// intact, while the artifact of the first one is deleted.
+			ns := &corev1.Namespace{}
+			g.Expect(testClient.Get(ctx, client.ObjectKey{Name: tgtName}, ns)).To(Succeed())
+			g.Expect(ns.DeletionTimestamp).To(BeNil())
+			g.Expect(ns.Labels).To(HaveKeyWithValue(swapi.ArtifactGeneratorLabel, string(newObj.UID)))
+			g.Expect(testClient.Get(ctx, client.ObjectKey{Name: "new-git", Namespace: tgtName}, &sourcev1.ExternalArtifact{})).To(Succeed())
+			err = testClient.Get(ctx, client.ObjectKey{Name: "old-git", Namespace: tgtName}, &sourcev1.ExternalArtifact{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+			// The second generator can still prune the namespace.
+			g.Expect(testClient.Delete(ctx, newObj)).To(Succeed())
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: newKey})
+			g.Expect(err).ToNot(HaveOccurred())
+			expectNamespaceDeleted(g, ctx, tgtName)
+		})
+	}
+}
+
+func TestArtifactGeneratorReconciler_DeleteNamespace(t *testing.T) {
+	tests := []struct {
+		name        string
+		owner       string
+		labels      map[string]string
+		annotations map[string]string
+		denied      string
+		deleted     bool
+		wantErr     string
+		wantVerbs   []string
+	}{
+		{name: "owned", owner: "uid", deleted: true, wantVerbs: []string{"get", "delete"}},
+		{name: "label removed", deleted: true, wantVerbs: []string{"get", "delete"}},
+		{name: "taken over", owner: "other-uid", wantVerbs: []string{"get"}},
+		{name: "taken over without delete", owner: "other-uid", denied: "delete", wantVerbs: []string{"get"}},
+		{
+			name:        "taken over with malformed external finalizer",
+			owner:       "other-uid",
+			annotations: map[string]string{swapi.ExternalFinalizerAnnotation: "self"},
+			wantVerbs:   []string{"get"},
+		},
+		{
+			name:        "owned with external finalizer",
+			owner:       "uid",
+			annotations: map[string]string{swapi.ExternalFinalizerAnnotation: "core/v1/ConfigMap/flux-system/fin/uid-1"},
+			wantVerbs:   []string{"get"},
+		},
+		{
+			name:        "owned with prune disabled",
+			owner:       "uid",
+			annotations: map[string]string{swapi.PruneAnnotation: swapi.DisabledValue},
+			wantVerbs:   []string{"get"},
+		},
+		{
+			name:        "owned with prune disabled in upper case",
+			owner:       "uid",
+			annotations: map[string]string{swapi.PruneAnnotation: strings.ToUpper(swapi.DisabledValue)},
+			wantVerbs:   []string{"get"},
+		},
+		{
+			name:      "owned with prune disabled by label",
+			owner:     "uid",
+			labels:    map[string]string{swapi.PruneAnnotation: swapi.DisabledValue},
+			wantVerbs: []string{"get"},
+		},
+		{
+			name:        "owned with reconcile disabled",
+			owner:       "uid",
+			annotations: map[string]string{swapi.ReconcileAnnotation: swapi.DisabledValue},
+			wantVerbs:   []string{"get"},
+		},
+		{
+			name:        "owned with apply ignored",
+			owner:       "uid",
+			annotations: map[string]string{swapi.SSAAnnotation: swapi.IgnoreValue},
+			wantVerbs:   []string{"get"},
+		},
+		{
+			name:      "owned without get",
+			owner:     "uid",
+			denied:    "get",
+			wantErr:   "is not allowed to get",
+			wantVerbs: []string{"get"},
+		},
+		{
+			name:      "owned without delete",
+			owner:     "uid",
+			denied:    "delete",
+			wantErr:   "is not allowed to delete",
+			wantVerbs: []string{"get", "delete"},
+		},
+		{
+			name:        "owned with malformed external finalizer",
+			owner:       "uid",
+			annotations: map[string]string{swapi.ExternalFinalizerAnnotation: "self"},
+			wantErr:     swapi.ExternalFinalizerAnnotation,
+			wantVerbs:   []string{"get"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx := context.Background()
+
+			var verbs []string
+			authClient := fake.NewClientBuilder().
+				WithScheme(NewTestScheme()).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						review := obj.(*authzv1.SubjectAccessReview)
+						verb := review.Spec.ResourceAttributes.Verb
+						verbs = append(verbs, verb)
+						review.Status.Allowed = verb != tt.denied
+						return nil
+					},
+				}).Build()
+
+			ns := &corev1.Namespace{Name: "tenant", Labels: map[string]string{}, Annotations: tt.annotations}
+			maps.Copy(ns.Labels, tt.labels)
+			if tt.owner != "" {
+				ns.Labels[swapi.ArtifactGeneratorLabel] = tt.owner
+			}
+			kubeClient := fake.NewClientBuilder().WithScheme(NewTestScheme()).WithObjects(ns).Build()
+			reconciler := &ArtifactGeneratorReconciler{Client: kubeClient}
+
+			obj := &swapi.ArtifactGenerator{Name: "test", Namespace: "src", UID: "uid"}
+			obj.Spec.ServiceAccountName = "sa"
+			err := reconciler.deleteNamespace(ctx, obj, ns.Name, newAccessChecker(authClient, obj, ""))
+			if tt.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tt.wantErr)))
+			} else {
+				g.Expect(err).ToNot(HaveOccurred())
+			}
+			g.Expect(verbs).To(Equal(tt.wantVerbs))
+
+			err = kubeClient.Get(ctx, client.ObjectKeyFromObject(ns), &corev1.Namespace{})
+			g.Expect(apierrors.IsNotFound(err)).To(Equal(tt.deleted))
+
+			// A missing namespace is treated as already gone.
+			g.Expect(reconciler.deleteNamespace(ctx, obj, "does-not-exist", newAllowAllAccessChecker(obj))).To(Succeed())
+		})
+	}
+}
+
+func TestArtifactGeneratorReconciler_DeleteNamespaceRequest(t *testing.T) {
+	g := NewWithT(t)
+	ctx := context.Background()
+
+	var deleteOpts client.DeleteOptions
+	deleteErr := apierrors.NewNotFound(corev1.Resource("namespaces"), "tenant")
+	ns := &corev1.Namespace{Name: "tenant", UID: "ns-uid"}
+	kubeClient := fake.NewClientBuilder().
+		WithScheme(NewTestScheme()).
+		WithObjects(ns).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				deleteOpts.ApplyOptions(opts)
+				return deleteErr
+			},
+		}).Build()
+	g.Expect(kubeClient.Get(ctx, client.ObjectKeyFromObject(ns), ns)).To(Succeed())
+
+	// A namespace deleted after its verification is treated as already gone.
+	reconciler := &ArtifactGeneratorReconciler{Client: kubeClient}
+	obj := &swapi.ArtifactGenerator{Name: "test", Namespace: "src", UID: "uid"}
+	g.Expect(reconciler.deleteNamespace(ctx, obj, ns.Name, newAllowAllAccessChecker(obj))).To(Succeed())
+
+	g.Expect(deleteOpts.PropagationPolicy).To(HaveValue(Equal(metav1.DeletePropagationBackground)))
+	g.Expect(deleteOpts.Preconditions).ToNot(BeNil())
+	g.Expect(deleteOpts.Preconditions.UID).To(HaveValue(Equal(ns.UID)))
+	g.Expect(deleteOpts.Preconditions.ResourceVersion).To(HaveValue(Equal(ns.ResourceVersion)))
+
+	// Any other error is returned for the deletion to be retried.
+	deleteErr = apierrors.NewForbidden(corev1.Resource("namespaces"), "tenant", errors.New("denied"))
+	err := reconciler.deleteNamespace(ctx, obj, ns.Name, newAllowAllAccessChecker(obj))
+	g.Expect(apierrors.IsForbidden(err)).To(BeTrue())
+}
+
+// Changes made to the namespace between its verification and the deletion
+// must not result in the deletion of the namespace.
+func TestArtifactGeneratorReconciler_DeleteNamespaceConcurrentChange(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(ns *corev1.Namespace)
+	}{
+		{
+			name: "taken over",
+			change: func(ns *corev1.Namespace) {
+				ns.Labels[swapi.ArtifactGeneratorLabel] = "other-uid"
+			},
+		},
+		{
+			name: "prune disabled",
+			change: func(ns *corev1.Namespace) {
+				ns.Annotations = map[string]string{swapi.PruneAnnotation: swapi.DisabledValue}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			g := NewWithT(t)
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			ns := &corev1.Namespace{
+				Name:   fmt.Sprintf("test-mns-race-%s", rand.String(5)),
+				Labels: map[string]string{swapi.ArtifactGeneratorLabel: "uid"},
+			}
+			g.Expect(testClient.Create(ctx, ns)).To(Succeed())
+
+			reconciler := getArtifactGeneratorReconciler()
+			reconciler.Client = &deleteHookClient{Client: testClient, hook: func() {
+				changed := ns.DeepCopy()
+				tt.change(changed)
+				g.Expect(testClient.Update(ctx, changed)).To(Succeed())
+			}}
+
+			obj := &swapi.ArtifactGenerator{Name: "test", Namespace: "src", UID: "uid"}
+			err := reconciler.deleteNamespace(ctx, obj, ns.Name, newAllowAllAccessChecker(obj))
+			g.Expect(apierrors.IsConflict(err)).To(BeTrue())
+
+			// The retry detects the change.
+			g.Expect(reconciler.deleteNamespace(ctx, obj, ns.Name, newAllowAllAccessChecker(obj))).To(Succeed())
+			g.Expect(testClient.Get(ctx, client.ObjectKeyFromObject(ns), ns)).To(Succeed())
+			g.Expect(ns.DeletionTimestamp).To(BeNil())
+		})
+	}
 }
 
 func TestArtifactGeneratorReconciler_ManagedNamespacesNoPrune(t *testing.T) {

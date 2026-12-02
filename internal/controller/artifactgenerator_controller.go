@@ -68,6 +68,8 @@ type ArtifactGeneratorReconciler struct {
 	DefaultServiceAccount     string
 	DisallowedFieldManagers   []string
 	ArtifactServerTLSConfig   *tls.Config
+
+	artifactLocks artifactLocker
 }
 
 // +kubebuilder:rbac:groups=source.extensions.fluxcd.io,resources=artifactgenerators,verbs=get;list;watch;create;update;patchStatus;delete
@@ -269,6 +271,24 @@ func (r *ArtifactGeneratorReconciler) reconcile(ctx context.Context,
 		return ctrl.Result{RequeueAfter: obj.GetRequeueAfter()}, nil
 	}
 
+	// Prevent other ArtifactGenerators from building, publishing or removing
+	// the same ExternalArtifacts until this reconciliation is complete. The
+	// inventory is included as orphaned ExternalArtifacts may be pruned. The
+	// path pattern outputs are locked after the sources are fetched.
+	lease := r.artifactLocks.newLease()
+	defer lease.release()
+	lockKeys := inventoryLockKeys(obj)
+	if obj.Spec.PathPattern == "" {
+		reqs, err := buildArtifactRequests(obj, nil)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		lockKeys = append(lockKeys, outputLockKeys(obj, reqs)...)
+	}
+	if key, ok := lease.tryAcquire(lockKeys...); !ok {
+		return r.requeueBusy(ctx, obj, key), nil
+	}
+
 	// Mark the object as reconciling and remove any previous error conditions.
 	gotkconditions.MarkReconciling(obj,
 		gotkmeta.ProgressingReason,
@@ -317,6 +337,11 @@ func (r *ArtifactGeneratorReconciler) reconcile(ctx context.Context,
 			"%s", msg)
 		r.Eventf(obj, nil, corev1.EventTypeWarning, gotkmeta.BuildFailedReason, swapi.ActionBuild.String(), "%s", msg)
 		return ctrl.Result{}, err
+	}
+
+	// Lock the ExternalArtifacts expanded from the path pattern.
+	if key, ok := lease.tryAcquire(outputLockKeys(obj, reqs)...); !ok {
+		return r.requeueBusy(ctx, obj, key), nil
 	}
 
 	// Build all artifacts first. This stages the files, stores the artifacts
@@ -520,9 +545,10 @@ func (r *ArtifactGeneratorReconciler) reconcile(ctx context.Context,
 		}
 	}
 
-	// Garbage collect old artifacts in storage according to the retention policy.
+	// Garbage collect old artifacts in storage according to the retention policy,
+	// the path must point to the current artifact to exclude it from collection.
 	for _, eaRef := range eaRefs {
-		storagePath := gotkstroage.ArtifactPath(sourcev1.ExternalArtifactKind, eaRef.Namespace, eaRef.Name, "*")
+		storagePath := gotkstroage.ArtifactPath(sourcev1.ExternalArtifactKind, eaRef.Namespace, eaRef.Name, eaRef.Filename)
 		delFiles, err := r.Storage.GarbageCollect(ctx, gotkmeta.Artifact{Path: storagePath}, 5*time.Minute)
 		if err != nil {
 			log.Error(err, "failed to garbage collect artifacts", "path", storagePath)
