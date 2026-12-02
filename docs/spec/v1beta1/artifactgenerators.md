@@ -748,6 +748,12 @@ namespace is kept in the inventory and the deletion is retried on the next
 reconciliation, keeping the ArtifactGenerator in the terminating state when
 it is being deleted.
 
+Namespaces that carry the `source.extensions.fluxcd.io/generator` label of
+another ArtifactGenerator are not pruned. When an ArtifactGenerator is recreated,
+its namespaces carry the label of the previous one until they are applied again.
+Existing namespaces with the `IfNotPresent` apply policy are never relabeled, so
+they must be deleted manually, or have the label removed before pruning.
+
 Deleting an ArtifactGenerator that manages namespaces or cross-namespace
 artifacts requires the authorizing ServiceAccount. If it is no longer
 available, the controller cannot prune the managed objects: it logs them, leaves
@@ -1003,7 +1009,11 @@ with one of the following reasons:
 
 - `type: Ready`
 - `status: "False"`
-- `reason: BuildFailed | SourceFetchFailed | ReconciliationFailed`
+- `reason: BuildFailed | SourceFetchFailed | ReconciliationFailed | DependencyNotReady`
+
+The `DependencyNotReady` reason is set when another ArtifactGenerator is
+reconciling one of the same ExternalArtifacts. The reconciliation is retried at
+the interval set with the `--requeue-dependency` controller flag.
 
 Transient errors (e.g. network issues) will cause the controller to
 retry the reconciliation after a backoff period, while terminal errors
@@ -1027,6 +1037,25 @@ The controller reports the list of objects managed by the ArtifactGenerator in
 the `.status.inventory` field. The inventory is used by the controller to keep
 track of the generated ExternalArtifacts and the managed namespaces, and to
 perform garbage collection of the ones that are no longer targeted.
+
+ExternalArtifacts that were taken over by another ArtifactGenerator are removed
+from the inventory of the previous owner without being deleted.
+
+When several ArtifactGenerators declare the same ExternalArtifact, the last one
+to reconcile takes it over. To move an ExternalArtifact to another
+ArtifactGenerator without it being deleted:
+
+1. Annotate the current owner with
+   `source.extensions.fluxcd.io/reconcile: disabled`, so that it doesn't take
+   the ExternalArtifact back.
+2. Add the artifact to the new owner and wait for it to become ready. A warning
+   event with the `OwnershipConflict` reason is expected.
+3. While the previous owner is still disabled, remove the artifact from its
+   `.spec.artifacts`. If the artifact is generated from a `.spec.pathPattern`,
+   remove its directory from the source instead, and wait for the source to
+   be updated.
+4. Remove the annotation from the previous owner, and request a reconciliation
+   with the `reconcile.fluxcd.io/requestedAt` annotation.
 
 Each entry has a `kind`:
 

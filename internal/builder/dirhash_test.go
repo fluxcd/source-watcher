@@ -26,8 +26,6 @@ import (
 	. "github.com/onsi/gomega"
 
 	gotkmeta "github.com/fluxcd/pkg/apis/meta"
-	gotkstorage "github.com/fluxcd/pkg/artifact/storage"
-	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
 	swapi "github.com/fluxcd/source-watcher/api/v2/v1beta1"
 )
@@ -213,8 +211,7 @@ func TestBuild_GarbageCollection(t *testing.T) {
 	}
 
 	// GC should delete artifacts older than retention
-	storagePath := gotkstorage.ArtifactPath(sourcev1.ExternalArtifactKind, "gc", spec.Name, "*")
-	deleted, err := testStorage.GarbageCollect(ctx, gotkmeta.Artifact{Path: storagePath}, 2*time.Second)
+	deleted, err := testStorage.GarbageCollect(ctx, *artifact3, 2*time.Second)
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(deleted).ToNot(BeEmpty())
 	g.Expect(testStorage.ArtifactExist(*artifact1)).To(BeFalse())
