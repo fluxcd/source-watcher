@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
+## 2.3.2
+
+**Release date:** 2026-12-10
+
+This patch release fixes garbage collection and pruning deleting artifacts and
+namespaces that are still in use. The current artifact is excluded from garbage
+collection whatever its age and the retention policy, and an ExternalArtifact
+taken over by another ArtifactGenerator is no longer pruned. ArtifactGenerators
+that publish the same ExternalArtifact no longer remove each other's artifacts:
+the busy one is marked as `DependencyNotReady` and requeued. The ExternalArtifact
+object is now deleted before its storage, so a rejected deletion does not leave
+it without an artifact. Namespaces labeled by a previous ArtifactGenerator are
+not pruned until they are applied again.
+
+Note that pruning ExternalArtifacts now requires the `get` verb on the
+ServiceAccount, in addition to `delete`.
+
+Fixes:
+- Fix deletion of in-use artifacts and namespaces
+  [#430](https://github.com/fluxcd/source-watcher/pull/430)
+
+Improvements:
+- Update fluxcd/pkg dependencies
+  [#431](https://github.com/fluxcd/source-watcher/pull/431)
+
 ## 2.3.1
 
 **Release date:** 2026-10-26
