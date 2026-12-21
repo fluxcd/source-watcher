@@ -174,6 +174,7 @@ func main() {
 		LeaderElectionReleaseOnCancel: leaderElectionOptions.ReleaseOnCancel,
 		LeaseDuration:                 &leaderElectionOptions.LeaseDuration,
 		RenewDeadline:                 &leaderElectionOptions.RenewDeadline,
+		RetryPeriod:                   &leaderElectionOptions.RetryPeriod,
 		Logger:                        ctrlruntime.Log,
 		Controller: ctrlcfg.Controller{
 			MaxConcurrentReconciles: concurrent,
