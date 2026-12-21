@@ -49,7 +49,7 @@ import (
 	gotklogger "github.com/fluxcd/pkg/runtime/logger"
 	gotkpprof "github.com/fluxcd/pkg/runtime/pprof"
 	gotkprobes "github.com/fluxcd/pkg/runtime/probes"
-	fluxspiffe "github.com/fluxcd/pkg/spiffe"
+	gotkspiffe "github.com/fluxcd/pkg/spiffe"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
 	swapi "github.com/fluxcd/source-watcher/api/v2/v1beta1"
@@ -116,11 +116,11 @@ func main() {
 		"The default ServiceAccount used to reconcile cross-namespace artifacts and managed namespaces when .spec.serviceAccountName is not set.")
 	flag.StringArrayVar(&disallowedFieldManagers, "override-manager", nil,
 		"Field manager disallowed to perform changes on managed resources.")
-	flag.StringArrayVar(&authorizedArtifactClients, fluxspiffe.ControllerFlagAuthorizedArtifactClientSPIFFEID, nil,
+	flag.StringArrayVar(&authorizedArtifactClients, gotkspiffe.ControllerFlagAuthorizedArtifactClientSPIFFEID, nil,
 		"SPIFFE ID authorized to fetch artifacts from the artifact server. Can be repeated.")
-	flag.StringArrayVar(&authorizedArtifactServers, fluxspiffe.ControllerFlagAuthorizedArtifactServerSPIFFEID, nil,
+	flag.StringArrayVar(&authorizedArtifactServers, gotkspiffe.ControllerFlagAuthorizedArtifactServerSPIFFEID, nil,
 		"SPIFFE ID of an artifact server authorized to serve artifacts. Can be repeated.")
-	flag.StringArrayVar(&authorizedEventServers, fluxspiffe.ControllerFlagAuthorizedEventServerSPIFFEID, nil,
+	flag.StringArrayVar(&authorizedEventServers, gotkspiffe.ControllerFlagAuthorizedEventServerSPIFFEID, nil,
 		"SPIFFE ID of an event server authorized to receive events. Can be repeated.")
 
 	aclOptions.BindFlags(flag.CommandLine)
@@ -239,7 +239,7 @@ func main() {
 		}()
 
 		if len(authorizedArtifactClients) > 0 {
-			artifactTLSConfig, err := fluxspiffe.BuildTLSConfig(source, authorizedArtifactClients...)
+			artifactTLSConfig, err := gotkspiffe.BuildTLSConfig(source, authorizedArtifactClients...)
 			if err != nil {
 				setupLog.Error(err, "unable to configure SPIFFE mTLS for the artifact server")
 				os.Exit(1)
@@ -249,7 +249,7 @@ func main() {
 		}
 
 		if len(authorizedArtifactServers) > 0 {
-			artifactServerTLSConfig, err = fluxspiffe.BuildTLSConfig(source, authorizedArtifactServers...)
+			artifactServerTLSConfig, err = gotkspiffe.BuildTLSConfig(source, authorizedArtifactServers...)
 			if err != nil {
 				setupLog.Error(err, "unable to configure SPIFFE mTLS for the artifact fetcher")
 				os.Exit(1)
@@ -258,7 +258,7 @@ func main() {
 		}
 
 		if len(authorizedEventServers) > 0 {
-			eventTLSConfig, err = fluxspiffe.BuildTLSConfig(source, authorizedEventServers...)
+			eventTLSConfig, err = gotkspiffe.BuildTLSConfig(source, authorizedEventServers...)
 			if err != nil {
 				setupLog.Error(err, "unable to configure SPIFFE mTLS for the event server")
 				os.Exit(1)
