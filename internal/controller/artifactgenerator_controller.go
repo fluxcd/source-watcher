@@ -829,6 +829,10 @@ func (r *ArtifactGeneratorReconciler) reconcileExternalArtifact(ctx context.Cont
 	}
 
 	// Update the status of the ExternalArtifact with the artifact details.
+	// The apply response carries the current status of the object, which is
+	// compared with the desired status to skip the status patch when only
+	// the timestamps would change.
+	currentStatus := ea.Status.DeepCopy()
 	ea.ManagedFields = nil
 	ea.Status = sourcev1.ExternalArtifactStatus{
 		Artifact: artifact,
@@ -844,14 +848,16 @@ func (r *ArtifactGeneratorReconciler) reconcileExternalArtifact(ctx context.Cont
 		},
 		ExportedInputs: exportedInputs,
 	}
-	statusOpts := &client.SubResourcePatchOptions{
-		FieldManager: r.ControllerName,
-	}
-	if err := auth.ensureExternalArtifactVerb(ctx, namespace, "patch", "status"); err != nil {
-		return nil, nil, err
-	}
-	if err := r.Client.Status().Patch(ctx, ea, client.Apply, statusOpts); err != nil {
-		return nil, nil, fmt.Errorf("failed to patchStatus ExternalArtifact status: %w", err)
+	if !externalArtifactStatusUpToDate(currentStatus, &ea.Status) {
+		statusOpts := &client.SubResourcePatchOptions{
+			FieldManager: r.ControllerName,
+		}
+		if err := auth.ensureExternalArtifactVerb(ctx, namespace, "patch", "status"); err != nil {
+			return nil, nil, err
+		}
+		if err := r.Client.Status().Patch(ctx, ea, client.Apply, statusOpts); err != nil {
+			return nil, nil, fmt.Errorf("failed to patchStatus ExternalArtifact status: %w", err)
+		}
 	}
 
 	// Log if the artifact is up to date or has changed. The per-artifact event
